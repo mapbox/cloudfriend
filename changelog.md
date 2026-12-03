@@ -1,5 +1,11 @@
 # Changelog
 
+## 10.0.0
+
+- **Breaking**: The default `Runtime` for Lambda shortcuts (and the hookshot functions built on them) is now `nodejs24.x` (was `nodejs22.x`). Functions that don't set `Runtime` explicitly will move to `nodejs24.x` on their next deploy. Node.js 24+ Lambda runtimes no longer support callback-style handlers, so any custom inline code relying on `(event, context, callback)` must be rewritten as an `async` function.
+- Rewrite the hookshot Passthrough and Github inline handlers as `async` functions so they run on `nodejs24.x` and later.
+- Hookshot shortcuts accept `nodejs26.x` (and tighten the runtime validation regex).
+
 ## 9.4.0
 
 - Add support for `Architectures` property to Lambda shortcuts.
