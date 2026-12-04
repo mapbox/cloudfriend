@@ -157,7 +157,7 @@ describe('[shortcuts] lambda', () => {
       Layers: ['arn:aws:lambda:us-east-2:590474943231:layer:AWS-Parameters-and-Secrets-Lambda-Extension:4'],
       MemorySize: 512,
       ReservedConcurrentExecutions: 10,
-      Runtime: 'nodejs22.x',
+      Runtime: 'nodejs24.x',
       Tags: [{ Key: 'a', Value: 'b' }],
       Timeout: 30,
       TracingConfig: { Mode: 'Active' },
@@ -1619,6 +1619,24 @@ const normalizeDeployment = (template) => {
   return JSON.parse(str);
 };
 
+// Evaluates a hookshot inline ZipFile handler with a fake Lambda SDK client.
+const loadHookshotHandler = (template, prefix, send) => {
+  const sub = template.Resources[`${prefix}Function`].Properties.Code.ZipFile['Fn::Sub'];
+  const code = (Array.isArray(sub) ? sub[0] : sub)
+    .replace(/\$\{WebhookSecret\}/g, 'abc123')
+    .replace(/\$\{Destination\}/g, 'destination-function');
+  const fakeRequire = (name) => {
+    if (name === '@aws-sdk/client-lambda') return {
+      InvokeCommand: function(input) { this.input = input; },
+      LambdaClient: function() { this.send = send; }
+    };
+    return require(name);
+  };
+  const mod = { exports: {} };
+  new Function('require', 'module', 'exports', code)(fakeRequire, mod, mod.exports);
+  return mod.exports.lambda;
+};
+
 describe('[shortcuts] hookshot passthrough', () => {
   test('throws without options', () => {
     expect(() => new cf.shortcuts.hookshot.Passthrough()).toThrow('Options required');
@@ -1654,10 +1672,51 @@ describe('[shortcuts] hookshot passthrough', () => {
     })).toThrow(/Only nodejs runtimes >= 18 are supported for hookshot lambdas, received: 'nodejs16.x'/);
   });
 
+  test('accepts lambda Runtime nodejs26.x', () => {
+    const passthrough = new cf.shortcuts.hookshot.Passthrough({
+      Prefix: 'Pass',
+      PassthroughTo: 'Destination',
+      Runtime: 'nodejs26.x'
+    });
+    expect(passthrough.Resources.PassFunction.Properties.Runtime).toEqual('nodejs26.x');
+  });
+
+  test('inline handler is async and behaves as expected', async () => {
+    const calls = [];
+    let reply = { Payload: Buffer.from(JSON.stringify({ statusCode: 200, body: 'ok' })) };
+    const handler = loadHookshotHandler(
+      new cf.shortcuts.hookshot.Passthrough({ Prefix: 'Pass', PassthroughTo: 'Destination' }),
+      'Pass',
+      async (command) => { calls.push(command.input); return reply; }
+    );
+
+    expect(handler.length).toEqual(1);
+
+    const options = handler({ httpMethod: 'OPTIONS', headers: { 'access-control-request-headers': 'x-foo' } });
+    expect(options).toBeInstanceOf(Promise);
+    expect(await options).toEqual({
+      statusCode: 200,
+      body: '',
+      headers: {
+        'Access-Control-Allow-Headers': 'x-foo',
+        'Access-Control-Allow-Methods': 'POST, OPTIONS',
+        'Access-Control-Allow-Origin': '*'
+      }
+    });
+    expect(calls).toEqual([]);
+
+    const event = { httpMethod: 'POST', headers: {}, body: '{}' };
+    expect(await handler(event)).toEqual({ statusCode: 200, body: 'ok', headers: { 'Access-Control-Allow-Origin': '*' } });
+    expect(calls).toEqual([{ FunctionName: 'destination-function', Payload: JSON.stringify(event) }]);
+
+    reply = {};
+    await expect(handler(event)).rejects.toThrow('Your Lambda function Destination did not provide a payload');
+  });
+
   const getDestinationLambda = () => new cf.shortcuts.Lambda({
     LogicalName: 'Destination',
     Code: {
-      ZipFile: 'module.exports.handler = (e, c, cb) => cb();'
+      ZipFile: 'module.exports.handler = async () => {};'
     }
   });
 
@@ -1763,10 +1822,52 @@ describe('[shortcuts] hookshot github', () => {
     })).toThrow(/Only nodejs runtimes >= 18 are supported for hookshot lambdas, received: 'nodejs16.x'/);
   });
 
+  test('accepts lambda Runtime nodejs26.x', () => {
+    const github = new cf.shortcuts.hookshot.Github({
+      Prefix: 'Pass',
+      PassthroughTo: 'Destination',
+      Runtime: 'nodejs26.x'
+    });
+    expect(github.Resources.PassFunction.Properties.Runtime).toEqual('nodejs26.x');
+  });
+
+  test('inline handler is async and behaves as expected', async () => {
+    const crypto = require('crypto');
+    const calls = [];
+    let fail = false;
+    const handler = loadHookshotHandler(
+      new cf.shortcuts.hookshot.Github({ Prefix: 'Pass', PassthroughTo: 'Destination' }),
+      'Pass',
+      async (command) => {
+        if (fail) throw new Error('invoke failed');
+        calls.push(command.input);
+      }
+    );
+    const sign = (body) => 'sha1=' + crypto.createHmac('sha1', 'abc123')
+      .update(Buffer.from(JSON.stringify(body))).digest('hex');
+
+    expect(handler.length).toEqual(1);
+
+    const bad = handler({ body: { a: 1 }, signature: 'sha1=nope' });
+    expect(bad).toBeInstanceOf(Promise);
+    await expect(bad).rejects.toThrow('invalid: signature does not match');
+
+    const ping = { zen: 'hi' };
+    expect(await handler({ body: ping, signature: sign(ping) })).toEqual('ignored ping request');
+    expect(calls).toEqual([]);
+
+    const body = { action: 'opened' };
+    expect(await handler({ body, signature: sign(body) })).toEqual('success');
+    expect(calls).toEqual([{ FunctionName: 'destination-function', Payload: JSON.stringify(body), InvocationType: 'Event' }]);
+
+    fail = true;
+    await expect(handler({ body, signature: sign(body) })).rejects.toThrow('invoke failed');
+  });
+
   const getDestinationLambda = () => new cf.shortcuts.Lambda({
     LogicalName: 'Destination',
     Code: {
-      ZipFile: 'module.exports.handler = (e, c, cb) => cb();'
+      ZipFile: 'module.exports.handler = async () => {};'
     }
   });
 

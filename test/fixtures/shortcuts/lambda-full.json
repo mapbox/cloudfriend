@@ -60,7 +60,7 @@
         ],
         "MemorySize": 512,
         "ReservedConcurrentExecutions": 10,
-        "Runtime": "nodejs22.x",
+        "Runtime": "nodejs24.x",
         "Timeout": 30,
         "TracingConfig": {
           "Mode": "Active"
